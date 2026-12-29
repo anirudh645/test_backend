@@ -109,19 +109,26 @@ def _auth() -> dict[str, str]:
 
 
 def test_portkey_preferred_over_anthropic_and_missing_key_raises(tmp_path: Path) -> None:
+    empty_env_file = tmp_path / "no.env"
     both = load_settings(
         overrides={"data_dir": str(tmp_path / "d1")},
+        dotenv_path=empty_env_file,
         env={"PORTKEY_API_KEY": FAKE_PORTKEY, "ANTHROPIC_API_KEY": FAKE_ANTHROPIC},
     )
     assert resolve_llm_auth_mode(both) == "portkey"
 
     only_ant = load_settings(
         overrides={"data_dir": str(tmp_path / "d2")},
+        dotenv_path=empty_env_file,
         env={"ANTHROPIC_API_KEY": FAKE_ANTHROPIC},
     )
     assert resolve_llm_auth_mode(only_ant) == "anthropic"
 
-    neither = load_settings(overrides={"data_dir": str(tmp_path / "d3")}, env={})
+    neither = load_settings(
+        overrides={"data_dir": str(tmp_path / "d3")},
+        dotenv_path=empty_env_file,
+        env={},
+    )
     with pytest.raises(MissingAPIKeyError, match="PORTKEY_API_KEY"):
         resolve_llm_auth_mode(neither)
 
@@ -263,3 +270,78 @@ async def test_task_assistant_acts_through_task_service_tool(m5_env) -> None:
     assert len(tasks) == 1
     assert tasks[0]["title"] == "Email Anita Beacon summary"
     assert tasks[0]["priority"] == "high"
+
+
+async def test_portkey_openai_compat_url_headers_and_tool_parsing(tmp_path: Path) -> None:
+    from langchain_core.messages import HumanMessage
+    from assistant.llm.providers import (
+        OpenAICompatChatModel,
+        _normalize_openai_chat_url,
+        build_chat_model,
+        safe_provider_status,
+    )
+
+    assert _normalize_openai_chat_url("https://api.portkey.ai") == "https://api.portkey.ai/v1/chat/completions"
+    assert _normalize_openai_chat_url("https://api.portkey.ai/v1/") == "https://api.portkey.ai/v1/chat/completions"
+    assert (
+        _normalize_openai_chat_url("https://gw.example/v1/chat/completions")
+        == "https://gw.example/v1/chat/completions"
+    )
+
+    s = load_settings(
+        overrides={"data_dir": str(tmp_path / "pk")},
+        dotenv_path=tmp_path / "no.env",
+        env={
+            "PORTKEY_API_KEY": f"  {FAKE_PORTKEY}  ",
+            "PORTKEY_BASE_URL": "https://api.portkey.ai/v1",
+            "PORTKEY_VIRTUAL_KEY": "vk-test-123",
+            "PORTKEY_PROVIDER": "anthropic",
+        },
+    )
+    client = build_chat_model(s, model_id="claude-3-5-sonnet-latest")
+    assert isinstance(client, OpenAICompatChatModel)
+    assert client.endpoint_url == "https://api.portkey.ai/v1/chat/completions"
+    assert client.headers["x-portkey-api-key"] == FAKE_PORTKEY
+    assert client.headers["x-portkey-virtual-key"] == "vk-test-123"
+    assert client.headers["x-portkey-provider"] == "anthropic"
+    assert "Authorization" not in client.headers
+
+    status = safe_provider_status(s)
+    assert status["protocol"] == "openai_compat"
+    assert status["portkey_virtual_key_configured"] is True
+    assert "vk-test-123" not in json.dumps(status)
+
+    captured: dict[str, Any] = {}
+
+    def fake_post(url: str, body: dict[str, Any], headers: dict[str, str], _timeout: float) -> dict[str, Any]:
+        captured["url"] = url
+        captured["body"] = body
+        captured["headers"] = headers
+        return {
+            "model": "claude-3-5-sonnet-latest",
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {"name": "get_tasks", "arguments": '{"status": "open"}'},
+                            }
+                        ],
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+        }
+
+    client._post_fn = fake_post
+    msg = await client.ainvoke([HumanMessage(content="List open tasks")])
+    assert captured["url"] == "https://api.portkey.ai/v1/chat/completions"
+    assert captured["body"]["model"] == "claude-3-5-sonnet-latest"
+    assert msg.tool_calls == [
+        {"id": "tc_1", "name": "get_tasks", "args": {"status": "open"}, "type": "tool_call"}
+    ]
+    assert msg.usage_metadata == {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}

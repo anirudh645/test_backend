@@ -70,6 +70,8 @@ ENV_TO_FIELD: dict[str, str] = {
     "ASSISTANT_SPEND_ALERT_THRESHOLD_USD": "spend_alert_threshold_usd",
     "PORTKEY_API_KEY": "portkey_api_key",
     "PORTKEY_BASE_URL": "portkey_base_url",
+    "PORTKEY_VIRTUAL_KEY": "portkey_virtual_key",
+    "PORTKEY_PROVIDER": "portkey_provider",
     "ANTHROPIC_API_KEY": "anthropic_api_key",
     "ANTHROPIC_BASE_URL": "anthropic_base_url",
 }
@@ -94,11 +96,13 @@ class Settings:
     api_port: int = 8000
     workspace_roots: list[str] = field(default_factory=list)
     portkey_base_url: str = ""
+    portkey_provider: str = ""
     anthropic_base_url: str = ""
 
     # Secrets (env / .env only — never persisted to settings.json)
     api_token: str = ""
     portkey_api_key: str = ""
+    portkey_virtual_key: str = ""
     anthropic_api_key: str = ""
 
     # Hot-reloadable settings

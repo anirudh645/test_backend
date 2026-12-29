@@ -50,6 +50,7 @@ RESTART_REQUIRED_FIELDS: frozenset[str] = frozenset(
         "api_token",
         "workspace_roots",
         "portkey_base_url",
+        "portkey_provider",
         "anthropic_base_url",
     }
 )
@@ -59,6 +60,7 @@ SECRET_FIELDS: frozenset[str] = frozenset(
     {
         "api_token",
         "portkey_api_key",
+        "portkey_virtual_key",
         "anthropic_api_key",
     }
 )
