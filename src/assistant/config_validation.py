@@ -543,6 +543,17 @@ def validate_setting_field(
     if field == "spend_alert_threshold_usd":
         return parse_float(value, field=field, minimum=0.0, source=source)
 
+    if field == "portkey_provider":
+        if not isinstance(value, str):
+            raise ConfigError(
+                "Setting 'portkey_provider' must be a string",
+                field=field,
+                value=value,
+                source=source,
+                expected="string (may be empty)",
+            )
+        return value.strip()
+
     # Remaining string fields: locale, date_format, active_profile, persona, language, default_model
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(
