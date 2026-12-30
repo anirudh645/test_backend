@@ -284,6 +284,10 @@ async def test_portkey_openai_compat_url_headers_and_tool_parsing(tmp_path: Path
     assert _normalize_openai_chat_url("https://api.portkey.ai") == "https://api.portkey.ai/v1/chat/completions"
     assert _normalize_openai_chat_url("https://api.portkey.ai/v1/") == "https://api.portkey.ai/v1/chat/completions"
     assert (
+        _normalize_openai_chat_url("https://aicp.us.deloitte.com/v1")
+        == "https://aicp.us.deloitte.com/v1/chat/completions"
+    )
+    assert (
         _normalize_openai_chat_url("https://gw.example/v1/chat/completions")
         == "https://gw.example/v1/chat/completions"
     )
@@ -293,18 +297,18 @@ async def test_portkey_openai_compat_url_headers_and_tool_parsing(tmp_path: Path
         dotenv_path=tmp_path / "no.env",
         env={
             "PORTKEY_API_KEY": f"  {FAKE_PORTKEY}  ",
-            "PORTKEY_BASE_URL": "https://api.portkey.ai/v1",
+            "PORTKEY_BASE_URL": "https://aicp.us.deloitte.com/v1",
             "PORTKEY_VIRTUAL_KEY": "vk-test-123",
             "PORTKEY_PROVIDER": "anthropic",
         },
     )
-    client = build_chat_model(s, model_id="claude-3-5-sonnet-latest")
+    client = build_chat_model(s, model_id="@anthropic/claude-sonnet-5")
     assert isinstance(client, OpenAICompatChatModel)
-    assert client.endpoint_url == "https://api.portkey.ai/v1/chat/completions"
+    assert client.endpoint_url == "https://aicp.us.deloitte.com/v1/chat/completions"
+    assert client.headers["Authorization"] == f"Bearer {FAKE_PORTKEY}"
     assert client.headers["x-portkey-api-key"] == FAKE_PORTKEY
     assert client.headers["x-portkey-virtual-key"] == "vk-test-123"
     assert client.headers["x-portkey-provider"] == "anthropic"
-    assert "Authorization" not in client.headers
 
     status = safe_provider_status(s)
     assert status["protocol"] == "openai_compat"
@@ -339,8 +343,8 @@ async def test_portkey_openai_compat_url_headers_and_tool_parsing(tmp_path: Path
 
     client._post_fn = fake_post
     msg = await client.ainvoke([HumanMessage(content="List open tasks")])
-    assert captured["url"] == "https://api.portkey.ai/v1/chat/completions"
-    assert captured["body"]["model"] == "claude-3-5-sonnet-latest"
+    assert captured["url"] == "https://aicp.us.deloitte.com/v1/chat/completions"
+    assert captured["body"]["model"] == "@anthropic/claude-sonnet-5"
     assert msg.tool_calls == [
         {"id": "tc_1", "name": "get_tasks", "args": {"status": "open"}, "type": "tool_call"}
     ]

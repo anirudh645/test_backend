@@ -224,15 +224,15 @@ def build_chat_model(
         pk_key = settings.portkey_api_key.strip()
         pk_virtual = settings.portkey_virtual_key.strip()
         pk_provider = settings.portkey_provider.strip()
-        ant_key = settings.anthropic_api_key.strip()
 
-        headers: dict[str, str] = {"x-portkey-api-key": pk_key}
+        headers: dict[str, str] = {
+            "Authorization": f"Bearer {pk_key}",
+            "x-portkey-api-key": pk_key,
+        }
         if pk_virtual:
             headers["x-portkey-virtual-key"] = pk_virtual
         if pk_provider:
             headers["x-portkey-provider"] = pk_provider
-        if ant_key:
-            headers["Authorization"] = f"Bearer {ant_key}"
 
         return OpenAICompatChatModel(
             model=model_id,
@@ -240,7 +240,7 @@ def build_chat_model(
             headers=headers,
             temperature=temperature,
             timeout=timeout,
-            secret_values=(pk_key, pk_virtual, ant_key),
+            secret_values=(pk_key, pk_virtual),
         )
     kwargs: dict[str, Any] = {
         "model": model_id,
