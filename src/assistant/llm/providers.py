@@ -1,5 +1,7 @@
-"""Provider factory supporting Portkey via OpenAI-compatible Chat Completions (/v1/chat/completions)
-with fallback to native ANTHROPIC_API_KEY (ChatAnthropic).
+"""Provider factory using the official OpenAI Python SDK (`AsyncOpenAI`) for every LLM call.
+
+Supports any OpenAI-compatible gateway (e.g. Deloitte AICP / Portkey via `PORTKEY_API_KEY` +
+`PORTKEY_BASE_URL`, or fallback `ANTHROPIC_API_KEY` + optional `ANTHROPIC_BASE_URL`).
 
 API keys are read solely from Settings (sourced from .env / environment variables) and are
 NEVER stored in the database, logged, or returned in any API response.
@@ -7,13 +9,9 @@ NEVER stored in the database, logged, or returned in any API response.
 
 from __future__ import annotations
 
-import asyncio
 import json
-import urllib.error
-import urllib.request
-from typing import Any, Callable
+from typing import Any
 
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
@@ -31,27 +29,21 @@ def resolve_llm_auth_mode(settings: Settings) -> str:
     if settings.anthropic_api_key:
         return "anthropic"
     raise MissingAPIKeyError(
-        "No LLM API key is configured. Set PORTKEY_API_KEY (recommended for Portkey gateway) "
+        "No LLM API key is configured. Set PORTKEY_API_KEY (recommended for AICP/Portkey gateway) "
         "or ANTHROPIC_API_KEY in your .env file and restart."
     )
 
 
-def _normalize_anthropic_base_url(raw_url: str) -> str:
-    """Normalize a user-provided base URL so ChatAnthropic doesn't double `/v1/v1/messages`."""
-    base = raw_url.strip().rstrip("/")
-    if base.endswith("/v1"):
-        base = base[:-3]
-    return base
-
-
-def _normalize_openai_chat_url(raw_url: str) -> str:
-    """Normalize a Portkey / OpenAI-compatible base URL to `/v1/chat/completions`."""
+def _normalize_openai_base_url(raw_url: str) -> str:
+    """Normalize a user-provided base URL for `OpenAI(base_url=...)` (ends with `/v1`)."""
     base = raw_url.strip().rstrip("/")
     if base.endswith("/v1/chat/completions"):
-        return base
-    if base.endswith("/v1"):
-        return f"{base}/chat/completions"
-    return f"{base}/v1/chat/completions"
+        return base[: -len("/chat/completions")]
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    if not base.endswith("/v1"):
+        base = f"{base}/v1"
+    return base
 
 
 def _to_openai_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
@@ -89,36 +81,43 @@ def _to_openai_messages(messages: list[BaseMessage]) -> list[dict[str, Any]]:
     return payload
 
 
-def _parse_openai_response(data: dict[str, Any]) -> AIMessage:
-    choices = data.get("choices") or []
-    message = (choices[0].get("message") if choices else None) or {}
-    content = message.get("content") or ""
+def _get(obj: Any, key: str, default: Any = None) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _parse_openai_response(data: Any) -> AIMessage:
+    """Parse an OpenAI SDK ChatCompletion object (or dict) into a LangChain AIMessage."""
+    choices = _get(data, "choices") or []
+    message = _get(choices[0], "message") if choices else None
+    content = _get(message, "content") or "" if message is not None else ""
     if isinstance(content, list):
         content = "\n".join(
-            str(part.get("text", "")) if isinstance(part, dict) else str(part)
+            str(_get(part, "text", "")) if isinstance(part, dict) else str(part)
             for part in content
         ).strip()
 
     parsed_tool_calls: list[dict[str, Any]] = []
-    for tc in message.get("tool_calls") or []:
-        fn = tc.get("function") or {}
-        raw_args = fn.get("arguments") or "{}"
+    for tc in (_get(message, "tool_calls") or []) if message is not None else []:
+        fn = _get(tc, "function")
+        raw_args = _get(fn, "arguments") or "{}" if fn is not None else "{}"
         try:
             args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
         except json.JSONDecodeError:
             args = {}
         parsed_tool_calls.append(
             {
-                "id": tc.get("id") or f"call_{len(parsed_tool_calls)}",
-                "name": str(fn.get("name", "")),
+                "id": _get(tc, "id") or f"call_{len(parsed_tool_calls)}",
+                "name": str(_get(fn, "name", "") if fn is not None else ""),
                 "args": args,
             }
         )
 
-    usage = data.get("usage") or {}
-    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    total_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+    usage = _get(data, "usage")
+    in_tok = int(_get(usage, "prompt_tokens") or _get(usage, "input_tokens") or 0) if usage is not None else 0
+    out_tok = int(_get(usage, "completion_tokens") or _get(usage, "output_tokens") or 0) if usage is not None else 0
+    total_tok = int(_get(usage, "total_tokens") or (in_tok + out_tok)) if usage is not None else in_tok + out_tok
     return AIMessage(
         content=str(content),
         tool_calls=parsed_tool_calls,
@@ -127,45 +126,72 @@ def _parse_openai_response(data: dict[str, Any]) -> AIMessage:
             "output_tokens": out_tok,
             "total_tokens": total_tok,
         },
-        response_metadata={"model": data.get("model"), "usage": usage},
+        response_metadata={
+            "model": _get(data, "model"),
+            "usage": {"input_tokens": in_tok, "output_tokens": out_tok, "total_tokens": total_tok},
+        },
     )
 
 
-class OpenAICompatChatModel:
-    """Zero-dependency OpenAI-compatible Chat Completions client (stdlib urllib)."""
+class OpenAISDKChatModel:
+    """Thin LangChain-compatible wrapper around `openai.AsyncOpenAI.chat.completions.create`."""
 
     def __init__(
         self,
         *,
         model: str,
-        endpoint_url: str,
-        headers: dict[str, str],
+        api_key: str,
+        base_url: str | None = None,
+        default_headers: dict[str, str] | None = None,
         temperature: float = 0.2,
         timeout: float = 60.0,
         tools: list[dict[str, Any]] | None = None,
         secret_values: tuple[str, ...] = (),
-        post_fn: Callable[[str, dict[str, Any], dict[str, str], float], dict[str, Any]] | None = None,
+        client: Any = None,
     ) -> None:
         self.model = model
-        self.endpoint_url = endpoint_url
-        self.headers = dict(headers)
+        self.api_key = api_key
+        self.base_url = base_url
+        self.default_headers = dict(default_headers) if default_headers else {}
         self.temperature = temperature
         self.timeout = timeout
         self._tools = list(tools) if tools else []
         self._secret_values = tuple(s for s in secret_values if s)
-        self._post_fn = post_fn
+        self._client = client
 
-    def bind_tools(self, tools: list[Any]) -> "OpenAICompatChatModel":
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        try:
+            from openai import AsyncOpenAI
+        except ImportError as exc:
+            raise RuntimeError(
+                "The 'openai' package is not installed. Run `pip install openai` inside Server/.venv."
+            ) from exc
+        kwargs: dict[str, Any] = {
+            "api_key": self.api_key,
+            "timeout": self.timeout,
+            "max_retries": 0,  # Retries and fallbacks are managed explicitly by LLMGateway
+        }
+        if self.base_url:
+            kwargs["base_url"] = self.base_url
+        if self.default_headers:
+            kwargs["default_headers"] = self.default_headers
+        self._client = AsyncOpenAI(**kwargs)
+        return self._client
+
+    def bind_tools(self, tools: list[Any]) -> "OpenAISDKChatModel":
         converted = [convert_to_openai_tool(t) for t in tools]
-        return OpenAICompatChatModel(
+        return OpenAISDKChatModel(
             model=self.model,
-            endpoint_url=self.endpoint_url,
-            headers=self.headers,
+            api_key=self.api_key,
+            base_url=self.base_url,
+            default_headers=self.default_headers,
             temperature=self.temperature,
             timeout=self.timeout,
             tools=converted,
             secret_values=self._secret_values,
-            post_fn=self._post_fn,
+            client=self._client,
         )
 
     def _scrub(self, text: str) -> str:
@@ -174,36 +200,20 @@ class OpenAICompatChatModel:
             out = out.replace(sec, "[REDACTED]")
         return out
 
-    def _post_sync(self, url: str, body: dict[str, Any], headers: dict[str, str], timeout: float) -> dict[str, Any]:
-        if self._post_fn is not None:
-            return self._post_fn(url, body, headers, timeout)
-        raw_bytes = json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(url, data=raw_bytes, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                self._scrub(f"AuthenticationError" if exc.code == 401 else f"HTTPError")
-                + f": Error code: {exc.code} - {self._scrub(detail)}"
-            ) from None
-        except urllib.error.URLError as exc:
-            raise RuntimeError(self._scrub(f"ConnectionError: {exc.reason}")) from None
-
     async def ainvoke(self, messages: list[BaseMessage]) -> AIMessage:
-        body: dict[str, Any] = {
+        client = self._get_client()
+        kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": _to_openai_messages(messages),
             "temperature": self.temperature,
         }
         if self._tools:
-            body["tools"] = self._tools
-        req_headers = {"Content-Type": "application/json", **self.headers}
-        data = await asyncio.to_thread(
-            self._post_sync, self.endpoint_url, body, req_headers, self.timeout
-        )
-        return _parse_openai_response(data)
+            kwargs["tools"] = self._tools
+        try:
+            resp = await client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise RuntimeError(self._scrub(f"{type(exc).__name__}: {exc}")) from None
+        return _parse_openai_response(resp)
 
 
 def build_chat_model(
@@ -212,46 +222,45 @@ def build_chat_model(
     model_id: str,
     temperature: float = 0.2,
     timeout: float = 60.0,
-) -> OpenAICompatChatModel | ChatAnthropic:
-    """Instantiate Portkey OpenAI-compatible client (when PORTKEY_API_KEY is set) or direct ChatAnthropic."""
+) -> OpenAISDKChatModel:
+    """Instantiate `OpenAISDKChatModel` using URLs and keys provided in .env."""
     mode = resolve_llm_auth_mode(settings)
     if mode == "portkey":
         if not settings.portkey_base_url:
             raise MissingAPIKeyError(
                 "PORTKEY_BASE_URL is not configured. Set PORTKEY_BASE_URL in Server/.env and restart."
             )
-        endpoint_url = _normalize_openai_chat_url(settings.portkey_base_url)
+        base_url = _normalize_openai_base_url(settings.portkey_base_url)
         pk_key = settings.portkey_api_key.strip()
         pk_virtual = settings.portkey_virtual_key.strip()
         pk_provider = settings.portkey_provider.strip()
 
-        headers: dict[str, str] = {
-            "Authorization": f"Bearer {pk_key}",
-            "x-portkey-api-key": pk_key,
-        }
+        headers: dict[str, str] = {"x-portkey-api-key": pk_key}
         if pk_virtual:
             headers["x-portkey-virtual-key"] = pk_virtual
         if pk_provider:
             headers["x-portkey-provider"] = pk_provider
 
-        return OpenAICompatChatModel(
+        return OpenAISDKChatModel(
             model=model_id,
-            endpoint_url=endpoint_url,
-            headers=headers,
+            api_key=pk_key,
+            base_url=base_url,
+            default_headers=headers,
             temperature=temperature,
             timeout=timeout,
             secret_values=(pk_key, pk_virtual),
         )
-    kwargs: dict[str, Any] = {
-        "model": model_id,
-        "api_key": settings.anthropic_api_key.strip(),
-        "temperature": temperature,
-        "timeout": timeout,
-        "max_retries": 0,
-    }
-    if settings.anthropic_base_url:
-        kwargs["anthropic_api_url"] = _normalize_anthropic_base_url(settings.anthropic_base_url)
-    return ChatAnthropic(**kwargs)
+
+    ant_key = settings.anthropic_api_key.strip()
+    base_url = _normalize_openai_base_url(settings.anthropic_base_url) if settings.anthropic_base_url else None
+    return OpenAISDKChatModel(
+        model=model_id,
+        api_key=ant_key,
+        base_url=base_url,
+        temperature=temperature,
+        timeout=timeout,
+        secret_values=(ant_key,),
+    )
 
 
 def safe_provider_status(settings: Settings) -> dict[str, Any]:
@@ -259,7 +268,7 @@ def safe_provider_status(settings: Settings) -> dict[str, Any]:
     if settings.portkey_api_key:
         return {
             "active_mode": "portkey",
-            "protocol": "openai_compat",
+            "protocol": "openai_sdk",
             "portkey_base_url": settings.portkey_base_url,
             "portkey_provider": settings.portkey_provider,
             "portkey_virtual_key_configured": bool(settings.portkey_virtual_key),
@@ -270,7 +279,7 @@ def safe_provider_status(settings: Settings) -> dict[str, Any]:
     if settings.anthropic_api_key:
         return {
             "active_mode": "anthropic",
-            "protocol": "anthropic_sdk",
+            "protocol": "openai_sdk",
             "portkey_base_url": settings.portkey_base_url,
             "anthropic_base_url": settings.anthropic_base_url,
             "portkey_key_configured": False,
@@ -278,7 +287,7 @@ def safe_provider_status(settings: Settings) -> dict[str, Any]:
         }
     return {
         "active_mode": "unconfigured",
-        "protocol": "none",
+        "protocol": "openai_sdk",
         "portkey_base_url": settings.portkey_base_url,
         "anthropic_base_url": settings.anthropic_base_url,
         "portkey_key_configured": False,

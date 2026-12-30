@@ -272,24 +272,25 @@ async def test_task_assistant_acts_through_task_service_tool(m5_env) -> None:
     assert tasks[0]["priority"] == "high"
 
 
-async def test_portkey_openai_compat_url_headers_and_tool_parsing(tmp_path: Path) -> None:
+async def test_openai_sdk_provider_url_headers_and_tool_parsing(tmp_path: Path) -> None:
+    from types import SimpleNamespace
     from langchain_core.messages import HumanMessage
     from assistant.llm.providers import (
-        OpenAICompatChatModel,
-        _normalize_openai_chat_url,
+        OpenAISDKChatModel,
+        _normalize_openai_base_url,
         build_chat_model,
         safe_provider_status,
     )
 
-    assert _normalize_openai_chat_url("https://api.portkey.ai") == "https://api.portkey.ai/v1/chat/completions"
-    assert _normalize_openai_chat_url("https://api.portkey.ai/v1/") == "https://api.portkey.ai/v1/chat/completions"
+    assert _normalize_openai_base_url("https://api.portkey.ai") == "https://api.portkey.ai/v1"
+    assert _normalize_openai_base_url("https://api.portkey.ai/v1/") == "https://api.portkey.ai/v1"
     assert (
-        _normalize_openai_chat_url("https://aicp.us.deloitte.com/v1")
-        == "https://aicp.us.deloitte.com/v1/chat/completions"
+        _normalize_openai_base_url("https://aicp.us.deloitte.com/v1")
+        == "https://aicp.us.deloitte.com/v1"
     )
     assert (
-        _normalize_openai_chat_url("https://gw.example/v1/chat/completions")
-        == "https://gw.example/v1/chat/completions"
+        _normalize_openai_base_url("https://gw.example/v1/chat/completions")
+        == "https://gw.example/v1"
     )
 
     s = load_settings(
@@ -303,48 +304,62 @@ async def test_portkey_openai_compat_url_headers_and_tool_parsing(tmp_path: Path
         },
     )
     client = build_chat_model(s, model_id="@anthropic/claude-sonnet-5")
-    assert isinstance(client, OpenAICompatChatModel)
-    assert client.endpoint_url == "https://aicp.us.deloitte.com/v1/chat/completions"
-    assert client.headers["Authorization"] == f"Bearer {FAKE_PORTKEY}"
-    assert client.headers["x-portkey-api-key"] == FAKE_PORTKEY
-    assert client.headers["x-portkey-virtual-key"] == "vk-test-123"
-    assert client.headers["x-portkey-provider"] == "anthropic"
+    assert isinstance(client, OpenAISDKChatModel)
+    assert client.api_key == FAKE_PORTKEY
+    assert client.base_url == "https://aicp.us.deloitte.com/v1"
+    assert client.default_headers["x-portkey-api-key"] == FAKE_PORTKEY
+    assert client.default_headers["x-portkey-virtual-key"] == "vk-test-123"
+    assert client.default_headers["x-portkey-provider"] == "anthropic"
+
+    # Fallback mode (only ANTHROPIC_API_KEY) also uses OpenAISDKChatModel
+    s_alt = load_settings(
+        overrides={"data_dir": str(tmp_path / "alt")},
+        dotenv_path=tmp_path / "no.env",
+        env={
+            "ANTHROPIC_API_KEY": FAKE_ANTHROPIC,
+            "ANTHROPIC_BASE_URL": "https://aicp.us.deloitte.com/v1",
+        },
+    )
+    alt_client = build_chat_model(s_alt, model_id="@anthropic/claude-sonnet-5")
+    assert isinstance(alt_client, OpenAISDKChatModel)
+    assert alt_client.api_key == FAKE_ANTHROPIC
+    assert alt_client.base_url == "https://aicp.us.deloitte.com/v1"
 
     status = safe_provider_status(s)
-    assert status["protocol"] == "openai_compat"
+    assert status["protocol"] == "openai_sdk"
     assert status["portkey_virtual_key_configured"] is True
     assert "vk-test-123" not in json.dumps(status)
 
     captured: dict[str, Any] = {}
 
-    def fake_post(url: str, body: dict[str, Any], headers: dict[str, str], _timeout: float) -> dict[str, Any]:
-        captured["url"] = url
-        captured["body"] = body
-        captured["headers"] = headers
-        return {
-            "model": "claude-3-5-sonnet-latest",
-            "choices": [
-                {
-                    "message": {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "tc_1",
-                                "type": "function",
-                                "function": {"name": "get_tasks", "arguments": '{"status": "open"}'},
-                            }
-                        ],
-                    }
-                }
-            ],
-            "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
-        }
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                model="@anthropic/claude-sonnet-5",
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(
+                            content="",
+                            tool_calls=[
+                                SimpleNamespace(
+                                    id="tc_1",
+                                    function=SimpleNamespace(
+                                        name="get_tasks",
+                                        arguments='{"status": "open"}',
+                                    ),
+                                )
+                            ],
+                        )
+                    )
+                ],
+                usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30, total_tokens=150),
+            )
 
-    client._post_fn = fake_post
+    client._client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
     msg = await client.ainvoke([HumanMessage(content="List open tasks")])
-    assert captured["url"] == "https://aicp.us.deloitte.com/v1/chat/completions"
-    assert captured["body"]["model"] == "@anthropic/claude-sonnet-5"
+    assert captured["model"] == "@anthropic/claude-sonnet-5"
+    assert captured["messages"] == [{"role": "user", "content": "List open tasks"}]
     assert msg.tool_calls == [
         {"id": "tc_1", "name": "get_tasks", "args": {"status": "open"}, "type": "tool_call"}
     ]
