@@ -360,7 +360,32 @@ async def test_openai_sdk_provider_url_headers_and_tool_parsing(tmp_path: Path) 
     msg = await client.ainvoke([HumanMessage(content="List open tasks")])
     assert captured["model"] == "@anthropic/claude-sonnet-5"
     assert captured["messages"] == [{"role": "user", "content": "List open tasks"}]
+    assert "temperature" not in captured
     assert msg.tool_calls == [
         {"id": "tc_1", "name": "get_tasks", "args": {"status": "open"}, "type": "tool_call"}
     ]
     assert msg.usage_metadata == {"input_tokens": 120, "output_tokens": 30, "total_tokens": 150}
+
+    # If a caller explicitly passes temperature and the model rejects it as deprecated, retry without it
+    attempts: list[dict[str, Any]] = []
+
+    class _RejectTempCompletions:
+        async def create(self, **kwargs):
+            attempts.append(dict(kwargs))
+            if "temperature" in kwargs:
+                raise ValueError("Error code: 400 - `temperature` is deprecated for this model.")
+            return SimpleNamespace(
+                model="@anthropic/claude-haiku-5-5",
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Hello!", tool_calls=[]))],
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+            )
+
+    temp_client = OpenAISDKChatModel(
+        model="@anthropic/claude-haiku-5-5",
+        api_key=FAKE_PORTKEY,
+        temperature=0.2,
+        client=SimpleNamespace(chat=SimpleNamespace(completions=_RejectTempCompletions())),
+    )
+    reply = await temp_client.ainvoke([HumanMessage(content="Hi")])
+    assert reply.content == "Hello!"
+    assert "temperature" in attempts[0] and "temperature" not in attempts[1]

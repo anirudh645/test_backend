@@ -143,7 +143,7 @@ class OpenAISDKChatModel:
         api_key: str,
         base_url: str | None = None,
         default_headers: dict[str, str] | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
         timeout: float = 60.0,
         tools: list[dict[str, Any]] | None = None,
         secret_values: tuple[str, ...] = (),
@@ -205,14 +205,31 @@ class OpenAISDKChatModel:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": _to_openai_messages(messages),
-            "temperature": self.temperature,
         }
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
         if self._tools:
             kwargs["tools"] = self._tools
         try:
             resp = await client.chat.completions.create(**kwargs)
         except Exception as exc:
-            raise RuntimeError(self._scrub(f"{type(exc).__name__}: {exc}")) from None
+            err_text = str(exc).lower()
+            # Newer Anthropic/reasoning models reject `temperature` with HTTP 400.
+            if "temperature" in kwargs and "temperature" in err_text and (
+                "deprecated" in err_text or "not supported" in err_text or "unsupported" in err_text
+            ):
+                kwargs.pop("temperature", None)
+                try:
+                    resp = await client.chat.completions.create(**kwargs)
+                except Exception as retry_exc:
+                    exc = retry_exc
+                else:
+                    return _parse_openai_response(resp)
+            detail = f"{type(exc).__name__}: {exc}"
+            body = getattr(exc, "body", None)
+            if isinstance(body, dict) and body.get("hook_results"):
+                detail += f" | hook_results={json.dumps(body['hook_results'], default=str)}"
+            raise RuntimeError(self._scrub(detail)) from None
         return _parse_openai_response(resp)
 
 
@@ -220,7 +237,7 @@ def build_chat_model(
     settings: Settings,
     *,
     model_id: str,
-    temperature: float = 0.2,
+    temperature: float | None = None,
     timeout: float = 60.0,
 ) -> OpenAISDKChatModel:
     """Instantiate `OpenAISDKChatModel` using URLs and keys provided in .env."""
